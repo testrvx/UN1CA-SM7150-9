@@ -1,0 +1,4 @@
+id=libgui
+name=libgui generation check patch
+author=fedora-build
+description=No-ops the BufferQueue generation-number mismatch check in libgui.so so legacy OMX AVC hardware codecs keep working
