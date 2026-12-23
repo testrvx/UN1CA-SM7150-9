@@ -1,0 +1,4 @@
+id=gpu
+name=A73 V530 Adreno 618 GPU
+author=fedora-build, pascua28
+description=Updates Adreno 618 GPU driver blobs to V530 from a73xqxx
