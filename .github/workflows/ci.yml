@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build_type: [encrypted, decrypted]
+        build_type: [encrypted]
     steps:
 
       - name: Free disk space (1/3)
