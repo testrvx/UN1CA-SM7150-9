@@ -114,9 +114,88 @@ if [ -f "$MODPATH/system/lib/libremotedisplay_shim.so" ]; then
     cp -f "$MODPATH/system/lib/libremotedisplay_shim.so" "$WORK_DIR/system/system/lib/libremotedisplay_shim.so"
     SET_METADATA "system" "system/lib/libremotedisplay_shim.so" 0 0 644 "u:object_r:system_lib_file:s0"
 fi
-if [ -f "$WORK_DIR/system/system/etc/init/remotedisplay.rc" ] && \
-        ! grep -q "libremotedisplay_shim.so" "$WORK_DIR/system/system/etc/init/remotedisplay.rc"; then
-    sed -i '/^service remotedisplay /a \    setenv LD_PRELOAD /system/lib/libremotedisplay_shim.so' \
-        "$WORK_DIR/system/system/etc/init/remotedisplay.rc"
+# Use DT_NEEDED instead of LD_PRELOAD because init transitions remotedisplay to
+# u:r:remotedisplay:s0 (AT_SECURE=1), causing Bionic linker to strip LD_PRELOAD.
+if [ -f "$WORK_DIR/system/system/etc/init/remotedisplay.rc" ]; then
+    sed -i '/LD_PRELOAD.*libremotedisplay_shim\.so/d' "$WORK_DIR/system/system/etc/init/remotedisplay.rc"
 fi
+if [ -f "$WORK_DIR/system/system/lib/libremotedisplay_wfd.so" ]; then
+    if ! readelf -d "$WORK_DIR/system/system/lib/libremotedisplay_wfd.so" | grep -q "libremotedisplay_shim.so"; then
+        if ! command -v patchelf >/dev/null 2>&1; then
+            LOGE "patchelf is required to add DT_NEEDED libremotedisplay_shim.so to libremotedisplay_wfd.so"
+            exit 1
+        fi
+        patchelf --add-needed libremotedisplay_shim.so "$WORK_DIR/system/system/lib/libremotedisplay_wfd.so"
+    fi
+    # Patch r9qxxx PlaybackSession::addConsumerUsageBits() for Android 17 libgui ABI:
+    # vtable+0x7c shifted from getConsumerUsage() to getUniqueId(), ORing the 64-bit
+    # BufferQueue ID (pid << 32) into mConsumerUsageBits and causing Gralloc4 to reject
+    # every virtual display frame with -22 (grey screen on Wireless DeX / Smart View).
+    python3 - "$WORK_DIR/system/system/lib/libremotedisplay_wfd.so" << 'PYPATCH'
+import struct, sys
+path = sys.argv[1]
+data = bytearray(open(path, "rb").read())
+e_shoff = struct.unpack_from("<I", data, 32)[0]
+e_shentsize, e_shnum, _ = struct.unpack_from("<HHH", data, 46)
+secs = [struct.unpack_from("<10I", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+dynsym = [s for s in secs if s[1] == 11][0]
+dynstr = secs[dynsym[6]]
+strtab = data[dynstr[4]:dynstr[4] + dynstr[5]]
+target = b"_ZN7android17WifiDisplaySource15PlaybackSession20addConsumerUsageBitsERNS_2spINS_18SurfaceMediaSourceEEEy"
+fn_va = fn_sz = None
+for o in range(dynsym[4], dynsym[4] + dynsym[5], 16):
+    st_name, st_value, st_size = struct.unpack_from("<III", data, o)
+    if strtab[st_name:strtab.index(b"\x00", st_name)] == target:
+        fn_va, fn_sz = st_value & ~1, st_size
+        break
+if fn_va is None:
+    raise SystemExit("addConsumerUsageBits symbol not found in libremotedisplay_wfd.so")
+fn_fo = next(s[4] + (fn_va - s[3]) for s in secs if s[3] <= fn_va < s[3] + s[5])
+orig = bytes.fromhex("e26f06a928469047")  # ldr r2,[r4,#0x7c]; add r1,sp,#0x18; mov r0,r5; blx r2
+repl = bytes.fromhex("00200690079000bf")  # movs r0,#0; str r0,[sp,#0x18]; str r0,[sp,#0x1c]; nop
+chunk = bytes(data[fn_fo:fn_fo + fn_sz])
+if repl in chunk:
+    print("addConsumerUsageBits already patched.")
+else:
+    idx = chunk.find(orig)
+    if idx < 0:
+        raise SystemExit("Expected call sequence not found in addConsumerUsageBits")
+    data[fn_fo + idx:fn_fo + idx + 8] = repl
+    open(path, "wb").write(data)
+    print(f"Patched addConsumerUsageBits at fo={fn_fo + idx:#x} (va={fn_va + idx:#x})")
+
+# Unlock 1920x1080@60fps (CEA index 8, bitmask 0x180 = 1080p30 | 1080p60) across all 3 codecs
+vf_va = vf_sz = None
+for o in range(dynsym[4], dynsym[4] + dynsym[5], 16):
+    st_name, st_value, st_size = struct.unpack_from("<III", data, o)
+    if strtab[st_name:strtab.index(b"\x00", st_name)] == b"_ZN7android12VideoFormats25setSupportingVideoFormatsEb":
+        vf_va, vf_sz = st_value & ~1, st_size
+        break
+if vf_va is None:
+    raise SystemExit("setSupportingVideoFormats symbol not found in libremotedisplay_wfd.so")
+vf_fo = next(s[4] + (vf_va - s[3]) for s in secs if s[3] <= vf_va < s[3] + s[5])
+vf_orig = bytes.fromhex("00220723d0f80819a0f8209941f08001c0f80819")
+vf_repl = bytes.fromhex("00220823d0f80819a0f8209941f4c071c0f80819")
+vf_chunk = bytes(data[vf_fo:vf_fo + vf_sz])
+if vf_repl in vf_chunk and vf_orig not in vf_chunk:
+    print("setSupportingVideoFormats 1080p60 already patched.")
+else:
+    patched = 0
+    pos = 0
+    while True:
+        idx = bytes(data[vf_fo:vf_fo + vf_sz]).find(vf_orig, pos)
+        if idx < 0:
+            break
+        data[vf_fo + idx:vf_fo + idx + len(vf_orig)] = vf_repl
+        patched += 1
+        pos = idx + len(vf_orig)
+    if patched != 3:
+        raise SystemExit(f"Expected 3 codec blocks in setSupportingVideoFormats, patched {patched}")
+    open(path, "wb").write(data)
+    print(f"Patched {patched} codec blocks for 1080p60 in setSupportingVideoFormats.")
+PYPATCH
+fi
+# Force-disable HDCP in WFD (knoxpatch is disabled on M51, so wlan.wfd.hdcp was unset,
+# causing remotedisplay to select OMX.qcom.video.encoder.avc.secure which fails with -1010).
+SET_PROP "system" "wlan.wfd.hdcp" "disable"
 LOG_STEP_OUT

@@ -81,14 +81,7 @@ LOG_STEP_IN "- Removing WAV 32-bit PCM support"
 SET_PROP "system" "media.extractor.sec.pcm-32bit" --delete
 LOG_STEP_OUT
 
-LOG_STEP_IN "- Replacing default zram size with 0"
-if [ -f "$WORK_DIR/vendor/etc/fstab.ramplus" ]; then
-    EVAL "sed -i -E 's/zramsize=[^\"]*,/zramsize=0,/' \"$WORK_DIR/vendor/etc/fstab.ramplus\""
-fi
-if [ -f "$WORK_DIR/vendor/etc/fstab.emmc" ]; then
-    EVAL "sed -i -E 's/zramsize=[^\"]*/zramsize=0/' \"$WORK_DIR/vendor/etc/fstab.emmc\""
-fi
-LOG_STEP_OUT
+# Keep stock ZRAM enabled (matches vm.swappiness=100 for better multitasking on 6/8GB M51)
 
 if [[ "$BUILD_TYPE" == "-decrypted" ]]; then
     LOG_STEP_IN "- Setting unencrypted ROM properties"
@@ -235,6 +228,25 @@ if [ -f "$WORK_DIR/vendor/etc/selinux/vendor_sepolicy.cil" ]; then
 fi
 LOG_STEP_OUT
 
+LOG_STEP_IN "- Permitting init writes for UN1CA Performance Profile in SELinux policy"
+if [ -f "$WORK_DIR/system/system/etc/selinux/plat_sepolicy.cil" ]; then
+    if ! grep -qF "(allow init sysfs_devices_system_cpu (file (read write getattr open)))" "$WORK_DIR/system/system/etc/selinux/plat_sepolicy.cil"; then
+        echo "(allow init sysfs_devices_system_cpu (file (read write getattr open)))" >> "$WORK_DIR/system/system/etc/selinux/plat_sepolicy.cil"
+    fi
+    if ! grep -qF "(allow init proc_watermark_scale_factor (file (write open)))" "$WORK_DIR/system/system/etc/selinux/plat_sepolicy.cil"; then
+        echo "(allow init proc_watermark_scale_factor (file (write open)))" >> "$WORK_DIR/system/system/etc/selinux/plat_sepolicy.cil"
+    fi
+fi
+if [ -f "$WORK_DIR/vendor/etc/selinux/vendor_sepolicy.cil" ]; then
+    if ! grep -qF "(allow init_30_0 vendor_sysfs_kgsl (file (read write getattr open)))" "$WORK_DIR/vendor/etc/selinux/vendor_sepolicy.cil"; then
+        echo "(allow init_30_0 vendor_sysfs_kgsl (file (read write getattr open)))" >> "$WORK_DIR/vendor/etc/selinux/vendor_sepolicy.cil"
+    fi
+    if ! grep -qF "(allow init_30_0 sysfs_devices_system_cpu_30_0 (file (read write getattr open)))" "$WORK_DIR/vendor/etc/selinux/vendor_sepolicy.cil"; then
+        echo "(allow init_30_0 sysfs_devices_system_cpu_30_0 (file (read write getattr open)))" >> "$WORK_DIR/vendor/etc/selinux/vendor_sepolicy.cil"
+    fi
+fi
+LOG_STEP_OUT
+
 LOG_STEP_IN "- Patching libstagefright to prevent fortify fread abort during video encoding"
 python3 - << 'EOF'
 import os
@@ -322,6 +334,11 @@ LOG_STEP_OUT
 # media_codecs_google_c2.xml and media_codecs_c2_sec.xml; injecting circular
 # <Include> tags across all media_codecs*.xml causes MediaCodecListGenerator to
 # fail (empty 16-byte codec list), breaking playback, thumbnails, and video uploads.
+
+LOG_STEP_IN "- Silencing SatelliteController logcat spam (no satellite hardware on M51)"
+SET_PROP "system" "persist.log.tag.SatelliteController" "E"
+SET_PROP "system" "persist.log.tag.TelephonyConfigUpdateInstallReceiver" "E"
+LOG_STEP_OUT
 
 LOG_STEP_IN "- Fixing NFC persistence across reboot"
 mkdir -p "$WORK_DIR/system/system/etc/init"
@@ -501,4 +518,103 @@ on property:sys.boot_completed=1
     exec_background - system system -- /system/bin/settings put global enable_non_resizable_multi_window 1
 EOF
 SET_METADATA "system" "system/etc/init/enable_wireless_dex.rc" "0" "0" "0644" "u:object_r:system_file:s0"
+python3 "$MODPATH/patch_dex_tile.py" \
+    "$WORK_DIR/system/system/priv-app/TouchWizHome_2017/TouchWizHome_2017.apk" \
+    "$SRC_DIR/security"
+LOG_STEP_OUT
+
+LOG_STEP_IN "- Patching Gallery Private Album to use KeepStorage100Impl (/data/sec/gallery/secured)"
+python3 "$MODPATH/patch_gallery_private.py" \
+    "$WORK_DIR/system/system/priv-app/SamsungGallery2018/SamsungGallery2018.apk" \
+    "$SRC_DIR/security"
+LOG_STEP_OUT
+
+LOG_STEP_IN "- Disabling non-functional Now Nudge components (keeping MDEReceiver for Now Brief)"
+cat << 'EOF' > "$WORK_DIR/system/system/etc/init/disable_nownudge.rc"
+on property:sys.boot_completed=1
+    exec_background - system system -- /system/bin/pm disable com.sec.android.app.launcher/com.sec.android.app.launcher.nownudge.service.AmbientNudgeRendererService
+    exec_background - system system -- /system/bin/pm disable com.sec.android.app.launcher/com.sec.android.app.launcher.nownudge.ui.feedback.FeedbackActivity
+    exec_background - system system -- /system/bin/pm disable com.sec.android.app.launcher/com.sec.android.app.launcher.nownudge.receiver.SmartReplyBroadcastReceiver
+    exec_background - system system -- /system/bin/pm disable com.samsung.android.smartsuggestions/com.samsung.android.smartsuggestions.feature.routinesuggestion.presenter.RoutineNudgeRegisterService
+EOF
+SET_METADATA "system" "system/etc/init/disable_nownudge.rc" "0" "0" "0644" "u:object_r:system_file:s0"
+LOG_STEP_OUT
+
+LOG_STEP_IN "- Decompressing compressed APEX modules in /system/apex for clean-flash boot stability"
+python3 - << 'PYEOF'
+import os, zipfile
+
+work_dir = os.environ.get("WORK_DIR", "")
+apex_dir = os.path.join(work_dir, "system", "system", "apex")
+fs_cfg = os.path.join(work_dir, "configs", "fs_config-system")
+fc_cfg = os.path.join(work_dir, "configs", "file_context-system")
+
+if os.path.isdir(apex_dir):
+    total_before = 0
+    total_after = 0
+    count = 0
+    decompressed = []
+    for name in sorted(os.listdir(apex_dir)):
+        if name.endswith("_compressed.apex"):
+            new_name = name[:-len("_compressed.apex")] + ".apex"
+        elif name.endswith(".capex"):
+            new_name = name[:-len(".capex")] + ".apex"
+        else:
+            continue
+
+        src = os.path.join(apex_dir, name)
+        dst = os.path.join(apex_dir, new_name)
+        if not zipfile.is_zipfile(src):
+            print(f"Skipping non-zip compressed apex: {name}")
+            continue
+
+        with zipfile.ZipFile(src, "r") as z:
+            if "original_apex" not in z.namelist():
+                print(f"Skipping (no original_apex entry): {name}")
+                continue
+            orig_size = os.path.getsize(src)
+            with z.open("original_apex") as src_f, open(dst, "wb") as dst_f:
+                while True:
+                    chunk = src_f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst_f.write(chunk)
+            new_size = os.path.getsize(dst)
+
+        os.remove(src)
+        total_before += orig_size
+        total_after += new_size
+        count += 1
+        decompressed.append((name, new_name))
+        print(f"Decompressed {name} -> {new_name} ({orig_size // 1024}KB -> {new_size // 1024}KB)")
+
+    # Update fs_config-system and file_context-system
+    if decompressed:
+        old_entries = {f"system/apex/{old}" for old, _ in decompressed}
+        new_names = [new for _, new in decompressed]
+
+        if os.path.isfile(fs_cfg):
+            with open(fs_cfg, "r") as f:
+                lines = [l for l in f if l.split(" ", 1)[0] not in old_entries and l.split(" ", 1)[0] not in {f"system/apex/{n}" for n in new_names}]
+            for n in new_names:
+                lines.append(f"system/apex/{n} 0 0 644 capabilities=0x0\n")
+            with open(fs_cfg, "w") as f:
+                f.writelines(lines)
+
+        if os.path.isfile(fc_cfg):
+            old_fc = {f"/system/apex/{old}".replace(".", "\\.") for old, _ in decompressed}
+            new_fc = {f"/system/apex/{n}".replace(".", "\\.") for n in new_names}
+            with open(fc_cfg, "r") as f:
+                lines = [l for l in f if l.split(" ", 1)[0] not in old_fc and l.split(" ", 1)[0] not in new_fc]
+            for n in new_names:
+                esc = f"/system/apex/{n}".replace(".", "\\.")
+                lines.append(f"{esc} u:object_r:system_file:s0\n")
+            with open(fc_cfg, "w") as f:
+                f.writelines(lines)
+
+        print(f"Decompressed {count} APEXes ({total_before // (1024*1024)}MB -> {total_after // (1024*1024)}MB)")
+    else:
+        print("No compressed APEXes found.")
+PYEOF
+SET_PROP "system" "apexd.config.compressed_apex" "false"
 LOG_STEP_OUT
